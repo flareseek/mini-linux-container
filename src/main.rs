@@ -1,12 +1,14 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use nix::fcntl::OFlag;
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sched::{CloneFlags, clone};
-use nix::sys::signal::Signal;
+use nix::sys::signal::{SigHandler, Signal, signal};
 use nix::sys::wait::{WaitStatus, waitpid};
-use nix::unistd::{chdir, execvp, pivot_root, sethostname};
+use nix::unistd::{chdir, execvp, pipe2, pivot_root, read, sethostname, write};
 use std::ffi::CString;
 use std::fs;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -51,6 +53,11 @@ fn main() -> Result<ExitCode> {
 }
 
 fn run(config: &RunArgs) -> Result<i32> {
+    let (read_fd, write_fd) = pipe2(OFlag::O_CLOEXEC).context("[parent] pipe2 실패")?;
+
+    let mut read_fd = Some(read_fd);
+    let mut write_fd = Some(write_fd);
+
     let flags = CloneFlags::CLONE_NEWUTS // hostname
         | CloneFlags::CLONE_NEWPID // pid
         | CloneFlags::CLONE_NEWNS // mount
@@ -62,11 +69,15 @@ fn run(config: &RunArgs) -> Result<i32> {
         std::process::id()
     ));
     let mut stack = vec![0u8; STACK_SIZE];
-    let callback = Box::new(|| match child_main(config, &overlay_dir) {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("컨테이너 실행 실패: {:?}", e);
-            1
+    let callback = Box::new(|| {
+        let read_fd = read_fd.take().unwrap();
+        let write_fd = write_fd.take().unwrap();
+        match child_main(config, &overlay_dir, read_fd, write_fd) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("컨테이너 실행 실패: {:?}", e);
+                1
+            }
         }
     });
 
@@ -79,6 +90,21 @@ fn run(config: &RunArgs) -> Result<i32> {
         )
     }
     .context("clone 실패 (root 실행 확인)")?;
+    drop(read_fd);
+    let write_fd = write_fd.context("[parent] write_fd take 실패")?;
+
+    // 컨테이너 안 프로세스가 signal 받도록
+    unsafe {
+        signal(Signal::SIGINT, SigHandler::SigIgn)?;
+        signal(Signal::SIGQUIT, SigHandler::SigIgn)?;
+    }
+
+    /*
+     * cgroup, network 설정
+     */
+
+    write(&write_fd, b"1").context("[parent] 컨테이너 시작 신호 전송 실패")?;
+    drop(write_fd);
 
     let status = waitpid(child_pid, None).context("[parent] waitpid 실패")?;
     if overlay_dir.exists() {
@@ -87,7 +113,22 @@ fn run(config: &RunArgs) -> Result<i32> {
     Ok(exit_code(status))
 }
 
-fn child_main(config: &RunArgs, overlay_dir: &Path) -> Result<()> {
+fn child_main(
+    config: &RunArgs,
+    overlay_dir: &Path,
+    read_fd: OwnedFd,
+    write_fd: OwnedFd,
+) -> Result<()> {
+    drop(write_fd);
+    let mut buf = [0u8; 1];
+
+    let n = read(&read_fd, &mut buf).context("[child] 컨테이너 시작 신호 수신 실패")?;
+    drop(read_fd);
+
+    if n == 0 {
+        bail!("[child] 컨테이너 시작 신호 수신 실패 (EOF)");
+    }
+
     sethostname(&config.hostname).context("[child] sethostname 실패")?;
     setup_rootfs(config, overlay_dir).context("[child] setup_rootfs 실패")?;
     let Err(e) = execvp(&config.cmd[0], &config.cmd);
