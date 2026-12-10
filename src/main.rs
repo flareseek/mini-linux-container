@@ -5,7 +5,7 @@ use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sched::{CloneFlags, clone};
 use nix::sys::signal::{SigHandler, Signal, signal};
 use nix::sys::wait::{WaitStatus, waitpid};
-use nix::unistd::{chdir, execvp, pipe2, pivot_root, read, sethostname, write};
+use nix::unistd::{Pid, chdir, execvp, pipe2, pivot_root, read, sethostname, write};
 use std::ffi::CString;
 use std::fs;
 use std::os::fd::OwnedFd;
@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const STACK_SIZE: usize = 1024 * 1024; // 1MB
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 #[cfg(test)]
 mod tests;
@@ -93,23 +94,29 @@ fn run(config: &RunArgs) -> Result<i32> {
     drop(read_fd);
     let write_fd = write_fd.context("[parent] write_fd take 실패")?;
 
-    // 컨테이너 안 프로세스가 signal 받도록
+    // 부모가 signal 무시하도록
     unsafe {
         signal(Signal::SIGINT, SigHandler::SigIgn)?;
         signal(Signal::SIGQUIT, SigHandler::SigIgn)?;
     }
 
-    /*
-     * cgroup, network 설정
-     */
+    // cgroup
+    let cgroup_dir = Path::new(CGROUP_ROOT).join(format!("mini-container-{child_pid}"));
 
-    write(&write_fd, b"1").context("[parent] 컨테이너 시작 신호 전송 실패")?;
+    let setup_result = (|| -> Result<()> {
+        // PID는 Copy trait
+        setup_cgroup(&cgroup_dir, child_pid).context("[parent] setup_cgroup 실패")?;
+        write(&write_fd, b"1").context("[parent] 컨테이너 시작 신호 전송 실패")?;
+        Ok(())
+    })();
     drop(write_fd);
 
     let status = waitpid(child_pid, None).context("[parent] waitpid 실패")?;
+    cleanup_cgroup(&cgroup_dir);
     if overlay_dir.exists() {
         fs::remove_dir_all(&overlay_dir).context("[parent] overlay_dir 제거 실패")?;
     }
+    setup_result?;
     Ok(exit_code(status))
 }
 
@@ -230,6 +237,41 @@ fn setup_device(base: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+fn setup_cgroup(cg_dir: &Path, pid: Pid) -> Result<()> {
+    fs::write(
+        Path::new(CGROUP_ROOT).join("cgroup.subtree_control"),
+        "+cpu +memory +pids",
+    )
+    .context("[parent] cgroup.subtree_control 설정 실패")?;
+
+    // 임시로 하드코딩
+    fs::create_dir(cg_dir).with_context(|| format!("[parent] {} 생성 실패", cg_dir.display()))?;
+    fs::write(cg_dir.join("memory.max"), "100M")
+        .with_context(|| format!("[parent] {} memory.max 설정 실패", cg_dir.display()))?;
+    fs::write(cg_dir.join("pids.max"), "10")
+        .with_context(|| format!("[parent] {} pids.max 설정 실패", cg_dir.display()))?;
+    fs::write(cg_dir.join("cpu.max"), "50000 100000")
+        .with_context(|| format!("[parent] {} cpu.max 설정 실패", cg_dir.display()))?;
+    fs::write(cg_dir.join("cgroup.procs"), format!("{}", pid))
+        .with_context(|| format!("[parent] {} cgroup.procs 설정 실패", cg_dir.display()))?;
+
+    Ok(())
+}
+
+fn cleanup_cgroup(cg_dir: &Path) {
+    if !cg_dir.exists() {
+        return;
+    }
+    for _ in 0..10 {
+        if fs::remove_dir(cg_dir).is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    eprintln!("[parent] warning: {} 삭제 실패", cg_dir.display());
+}
+
 fn exit_code(status: WaitStatus) -> i32 {
     match status {
         WaitStatus::Exited(_, code) => code,                 // 정상 종료
