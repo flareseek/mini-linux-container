@@ -10,10 +10,12 @@ use std::ffi::CString;
 use std::fs;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 const STACK_SIZE: usize = 1024 * 1024; // 1MB
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+const HOST_IP: &str = "10.0.0.1/24";
+const CONTAINER_IP: &str = "10.0.0.2/24";
 
 #[cfg(test)]
 mod tests;
@@ -106,6 +108,7 @@ fn run(config: &RunArgs) -> Result<i32> {
     let setup_result = (|| -> Result<()> {
         // PID는 Copy trait
         setup_cgroup(&cgroup_dir, child_pid).context("[parent] setup_cgroup 실패")?;
+        setup_network(child_pid).context("[parent] setup_network 실패")?;
         write(&write_fd, b"1").context("[parent] 컨테이너 시작 신호 전송 실패")?;
         Ok(())
     })();
@@ -270,6 +273,44 @@ fn cleanup_cgroup(cg_dir: &Path) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     eprintln!("[parent] warning: {} 삭제 실패", cg_dir.display());
+}
+
+fn setup_network(pid: Pid) -> Result<()> {
+    let pid_s = pid.to_string();
+    let host_if = format!("vh{pid}");
+    let ctr_if = format!("vc{pid}");
+
+    run_command(&[
+        "ip", "link", "add", &host_if, "type", "veth", "peer", "name", &ctr_if,
+    ])?;
+    run_command(&["ip", "link", "set", &ctr_if, "netns", &pid_s])?;
+    run_command(&["ip", "addr", "add", HOST_IP, "dev", &host_if])?;
+    run_command(&["ip", "link", "set", &host_if, "up"])?;
+
+    let in_ns = |args: &[&str]| -> Result<()> {
+        let mut full = vec!["nsenter", "-t", &pid_s, "-n"];
+        full.extend_from_slice(args);
+        run_command(&full)
+    };
+
+    in_ns(&["ip", "link", "set", &ctr_if, "name", "eth0"])?;
+    in_ns(&["ip", "addr", "add", CONTAINER_IP, "dev", "eth0"])?;
+    in_ns(&["ip", "link", "set", "eth0", "up"])?;
+    in_ns(&["ip", "link", "set", "lo", "up"])?;
+    Ok(())
+}
+
+fn run_command(args: &[&str]) -> Result<()> {
+    let status = Command::new(args[0])
+        .args(&args[1..])
+        .status()
+        .with_context(|| format!("{} 실행 실패", args[0]))?;
+
+    if !status.success() {
+        bail!("명령 실패: {} ({status})", args.join(" "));
+    }
+
+    Ok(())
 }
 
 fn exit_code(status: WaitStatus) -> i32 {
